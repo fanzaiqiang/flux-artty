@@ -1,181 +1,302 @@
-#!/usr/bin/env python3
-"""简单的 HTTP/HTTPS 代理服务器（线程池版，防线程耗尽）"""
+import asyncio
+import base64
+import struct
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
-import socket
-import sys
-import os
-import argparse
-import logging
-from urllib.parse import urlparse
-from concurrent.futures import ThreadPoolExecutor
-import threading
+app = FastAPI()
 
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger(__name__)
+# ==================== Hard-code 配置 ====================
+# 16字节的 Key（对应 JS 中由 U1~U5 转换出来的 16 字节二进制数据）
+# 这里写死了一个示例 32 位 hex 转成的 16 字节，可按需修改
+HARDCODED_KEY = bytes.fromhex("00000000000000000000000000000000")
+
+# 拨号超时时间（秒）
+DIAL_TIMEOUT = 1.5
+
+# 回退代理地址和端口（对应 JS 中的 connIp 和 port，不需要可留空）
+FALLBACK_IP = ""  # 例如: "1.2.3.4"
+FALLBACK_PORT = 0  # 例如: 443
+# ========================================================
 
 
-class ProxyHandler:
-    def __init__(self, client_socket, client_addr):
-        self.client_socket = client_socket
-        self.client_addr = client_addr
-        self.buffer_size = 65536
-        self.timeout = 60
+def parse_header(data: bytes, key: bytes):
+    """解析协议头部"""
+    if len(data) < 24:
+        return None
 
-    def handle(self):
+    request_key = data[1:17]
+    if request_key != key:
+        return None
+
+    p = 18 + data[17]
+    if p >= len(data):
+        return None
+
+    cmd = data[p]
+    p += 1
+    if cmd not in (1, 2):
+        return None
+    if p + 3 > len(data):
+        return None
+
+    port = (data[p] << 8) | data[p + 1]
+    p += 2
+
+    addr_type = data[p]
+    p += 1
+    host = None
+
+    if addr_type == 1:  # IPv4
+        if p + 4 > len(data):
+            return None
+        host = ".".join(str(b) for b in data[p : p + 4])
+        p += 4
+    elif addr_type == 2:  # Domain
+        if p >= len(data):
+            return None
+        length = data[p]
+        p += 1
+        if p + length > len(data):
+            return None
+        host = data[p : p + length].decode("utf-8", errors="ignore")
+        p += length
+    elif addr_type == 3:  # IPv6
+        if p + 16 > len(data):
+            return None
+        parts = []
+        for i in range(8):
+            val = (data[p + i * 2] << 8) | data[p + i * 2 + 1]
+            parts.append(format(val, "x"))
+        host = ":".join(parts)
+        p += 16
+    else:
+        return None
+
+    if not host:
+        return None
+
+    return {
+        "version": data[0],
+        "udp": cmd == 2,
+        "host": host,
+        "port": port,
+        "payload": data[p:],
+    }
+
+
+def decode_early(value: str, key: bytes):
+    """解码 Sec-WebSocket-Protocol 中的早期数据"""
+    if not value:
+        return None
+    try:
+        val_fixed = value.replace("-", "+").replace("_", "/")
+        padding = len(val_fixed) % 4
+        if padding:
+            val_fixed += "=" * (4 - padding)
+        data = base64.b64decode(val_fixed)
+        if len(data) < 18:
+            return None
+        if data[1:17] != key:
+            return None
+        return data
+    except Exception:
+        return None
+
+
+async def dial_target(host: str, port: int, payload: bytes = None):
+    """带超时限制的 TCP 拨号"""
+    try:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port), timeout=DIAL_TIMEOUT
+        )
+        if payload:
+            writer.write(payload)
+            await writer.drain()
+        return reader, writer
+    except Exception as e:
+        raise e
+
+
+@app.websocket("/")
+async def websocket_endpoint(websocket: WebSocket):
+    await websocket.accept()
+
+    early_header = websocket.headers.get("sec-websocket-protocol", "")
+    key = HARDCODED_KEY
+
+    remote_reader = None
+    remote_writer = None
+    dns_writer = None
+    connecting = False
+    queue = []
+    session_lock = asyncio.Lock()
+
+    async def send_ws(data: bytes):
         try:
-            self.client_socket.settimeout(self.timeout)
-            request = self.client_socket.recv(self.buffer_size)
-            if not request:
-                return
-
-            first_line = request.split(b'\n')[0].decode('utf-8', errors='ignore')
-            parts = first_line.split()
-            if len(parts) < 2:
-                return
-
-            method, url = parts[0], parts[1]
-            logger.info(f"{self.client_addr} - {method} {url}")
-
-            if method == 'CONNECT':
-                self.handle_connect(url)
-            else:
-                self.handle_http(request, url)
-
-        except Exception as e:
-            logger.error(f"处理请求时出错: {e}")
-        finally:
-            try:
-                self.client_socket.close()
-            except Exception:
-                pass
-
-    def handle_http(self, request, url):
-        parsed = urlparse(url if '://' in url else 'http://' + url)
-        host = parsed.hostname
-        port = parsed.port or 80
-        path = (parsed.path or '/') + (('?' + parsed.query) if parsed.query else '')
-
-        lines = request.decode('utf-8', errors='ignore').split('\n')
-        sp = lines[0].split()
-        lines[0] = f"{sp[0]} {path} {sp[2] if len(sp) > 2 else 'HTTP/1.1'}"
-        modified = '\n'.join(lines).encode('utf-8')
-
-        target_socket = None
-        try:
-            target_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            target_socket.settimeout(self.timeout)
-            target_socket.connect((host, port))
-            target_socket.sendall(modified)
-            self.forward_data(target_socket, self.client_socket)
-        except Exception as e:
-            logger.error(f"转发 HTTP 请求时出错: {e}")
-        finally:
-            if target_socket:
-                try:
-                    target_socket.close()
-                except Exception:
-                    pass
-
-    def handle_connect(self, url):
-        host, _, port_s = url.partition(':')
-        port = int(port_s or 443)
-
-        target_socket = None
-        try:
-            target_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            target_socket.settimeout(self.timeout)
-            target_socket.connect((host, port))
-            target_socket.settimeout(None)
-            self.client_socket.settimeout(None)
-
-            self.client_socket.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            self.forward_bidirectional(self.client_socket, target_socket)
-        except Exception as e:
-            logger.error(f"建立 CONNECT 隧道时出错: {e}")
-            try:
-                self.client_socket.sendall(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
-            except Exception:
-                pass
-        finally:
-            if target_socket:
-                try:
-                    target_socket.close()
-                except Exception:
-                    pass
-
-    def forward_bidirectional(self, s1, s2):
-        t1 = threading.Thread(target=self.forward_data, args=(s1, s2), daemon=True)
-        t2 = threading.Thread(target=self.forward_data, args=(s2, s1), daemon=True)
-        t1.start()
-        t2.start()
-        t1.join()
-        for s in (s1, s2):
-            try:
-                s.shutdown(socket.SHUT_RDWR)
-            except Exception:
-                pass
-        t2.join()
-
-    def forward_data(self, source, destination):
-        try:
-            while True:
-                data = source.recv(self.buffer_size)
-                if not data:
-                    break
-                destination.sendall(data)
+            await websocket.send_bytes(data)
         except Exception:
             pass
 
-
-class ProxyServer:
-    def __init__(self, host='0.0.0.0', port=18889, max_workers=200):
-        self.host = host
-        self.port = port
-        self.server_socket = None
-        self.pool = ThreadPoolExecutor(max_workers=max_workers)
-
-    def start(self):
+    async def close_all():
+        nonlocal remote_writer, dns_writer
         try:
-            self.server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self.server_socket.bind((self.host, self.port))
-            self.server_socket.listen(200)
-            logger.info(f"代理服务器启动在 {self.host}:{self.port} (max_workers={self.pool._max_workers})")
+            if remote_writer:
+                remote_writer.close()
+                await remote_writer.wait_closed()
+        except Exception:
+            pass
+        try:
+            if dns_writer:
+                dns_writer.close()
+                await dns_writer.wait_closed()
+        except Exception:
+            pass
+        try:
+            await websocket.close()
+        except Exception:
+            pass
 
+    async def via_proxy(payload: bytes):
+        nonlocal remote_reader, remote_writer
+        if not FALLBACK_IP or not FALLBACK_PORT:
+            raise Exception("ip or port param not set")
+        remote_reader, remote_writer = await dial_target(
+            FALLBACK_IP, FALLBACK_PORT, payload
+        )
+
+    async def pump(reader, response_header: bytes, retry_func=None):
+        received = False
+        try:
             while True:
-                client_socket, client_addr = self.server_socket.accept()
-                handler = ProxyHandler(client_socket, client_addr)
-                self.pool.submit(handler.handle)
+                chunk = await reader.read(8192)
+                if not chunk:
+                    break
+                received = True
+                if response_header:
+                    data_to_send = response_header + chunk
+                    response_header = None
+                else:
+                    data_to_send = chunk
+                await send_ws(data_to_send)
+        except Exception:
+            pass
 
-        except KeyboardInterrupt:
-            logger.info("正在关闭服务器...")
+        if not received and retry_func:
+            try:
+                await retry_func()
+                # 递归继续 pump
+                await pump(remote_reader, None, None)
+                return
+            except Exception:
+                pass
+
+        await close_all()
+
+    async def handle_tcp(h, response_header):
+        nonlocal remote_reader, remote_writer
+        try:
+            remote_reader, remote_writer = await dial_target(
+                h["host"], h["port"], h["payload"]
+            )
+            # 启动后台任务处理远程读取
+            asyncio.create_task(
+                pump(
+                    remote_reader,
+                    response_header,
+                    lambda: via_proxy(h["payload"]),
+                )
+            )
+        except Exception:
+            try:
+                await via_proxy(h["payload"])
+                asyncio.create_task(pump(remote_reader, response_header, None))
+            except Exception:
+                await close_all()
+
+    async def handle_dns(chunk: bytes, response_header: bytes):
+        nonlocal dns_writer
+        try:
+            if not dns_writer:
+                dns_reader, dns_writer = await asyncio.open_connection(
+                    "8.8.4.4", 53
+                )
+
+                async def dns_pump():
+                    try:
+                        resp = response_header
+                        while True:
+                            data = await dns_reader.read(8192)
+                            if not data:
+                                break
+                            if resp:
+                                await send_ws(resp + data)
+                                resp = None
+                            else:
+                                await send_ws(data)
+                    except Exception:
+                        pass
+
+                asyncio.create_task(dns_pump())
+
+            dns_writer.write(chunk)
+            await dns_writer.drain()
+        except Exception:
+            pass
+
+    async def on_data(buf: bytes):
+        nonlocal connecting, remote_writer, queue
+
+        if remote_writer:
+            remote_writer.write(buf)
+            await remote_writer.drain()
+            return
+
+        if connecting:
+            queue.append(buf)
+            return
+
+        h = parse_header(buf, key)
+        if not h:
+            raise Exception("bad header")
+
+        response_header = bytes([h["version"], 0])
+
+        if h["udp"]:
+            if h["port"] != 53:
+                raise Exception("only udp/53 is supported")
+            await handle_dns(h["payload"], response_header)
+            return
+
+        connecting = True
+        try:
+            await handle_tcp(h, response_header)
+            connecting = False
+
+            while remote_writer and queue:
+                remote_writer.write(queue.pop(0))
+                await remote_writer.drain()
         except Exception as e:
-            logger.error(f"服务器错误: {e}")
-        finally:
-            self.pool.shutdown(wait=False)
-            if self.server_socket:
-                self.server_socket.close()
+            connecting = False
+            await close_all()
+            raise e
 
+    # 处理早期数据 (early data)
+    early_data = decode_early(early_header, key)
+    if early_data:
+        async with session_lock:
+            await on_data(early_data)
 
-def main():
-    parser = argparse.ArgumentParser(description='HTTP 代理服务器')
-    parser.add_argument('--host', default='0.0.0.0')
-    parser.add_argument('--port', type=int, default=5000)
-    parser.add_argument('--workers', type=int, default=200, help='最大并发线程数')
-    parser.add_argument('--debug', action='store_true')
-    args = parser.parse_args()
-
-    # 优先使用环境变量 PORT（Infrlo / 大多数云平台都会注入）
-    port = args.port or int(os.environ.get("PORT", 18889))
-
-    if args.debug:
-        logging.getLogger().setLevel(logging.DEBUG)
-
-    ProxyServer(args.host, port, args.workers).start()
-
-
-if __name__ == '__main__':
-    main()
+    try:
+        while True:
+            message = await websocket.receive()
+            if "bytes" in message:
+                data = message["bytes"]
+                async with session_lock:
+                    await on_data(data)
+            elif "text" in message:
+                # 忽略纯文本，只处理二进制
+                continue
+    except WebSocketDisconnect:
+        await close_all()
+    except Exception:
+        await close_all()
