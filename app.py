@@ -117,6 +117,49 @@ async def dial_target(host: str, port: int, payload: bytes = None):
         raise e
 
 
+@app.get("/diag")
+async def diag():
+    """诊断：容器出站 DNS/建连/下载速度"""
+    import time
+    import ssl
+    out = {}
+    loop = asyncio.get_running_loop()
+    t = time.time()
+    try:
+        await asyncio.wait_for(loop.getaddrinfo("www.cloudflare.com", 443), 5)
+        out["dns_ms"] = int((time.time() - t) * 1000)
+    except Exception as e:
+        out["dns_ms"] = "ERR " + repr(e)[:60]
+    for name, host, port in (("tcp_1.1.1.1:443", "1.1.1.1", 443), ("tcp_8.8.4.4:53", "8.8.4.4", 53)):
+        t = time.time()
+        try:
+            _, w = await asyncio.wait_for(asyncio.open_connection(host, port), 5)
+            out[name + "_ms"] = int((time.time() - t) * 1000)
+            w.close()
+        except Exception as e:
+            out[name + "_ms"] = "ERR " + repr(e)[:60]
+    try:
+        r, w = await asyncio.wait_for(
+            asyncio.open_connection("speed.cloudflare.com", 443, ssl=ssl.create_default_context()), 8)
+        w.write(b"GET /__down?bytes=5000000 HTTP/1.1\r\nHost: speed.cloudflare.com\r\nConnection: close\r\n\r\n")
+        await w.drain()
+        total = 0
+        t1 = time.time()
+        while time.time() - t1 < 8:
+            c = await asyncio.wait_for(r.read(65536), 8)
+            if not c:
+                break
+            total += len(c)
+        dt = max(time.time() - t1, 0.001)
+        out["down_bytes"] = total
+        out["down_sec"] = round(dt, 2)
+        out["down_Mbps"] = round(total * 8 / dt / 1e6, 2)
+        w.close()
+    except Exception as e:
+        out["down"] = "ERR " + repr(e)[:80]
+    return out
+
+
 @app.websocket("/{path:path}")
 async def websocket_endpoint(websocket: WebSocket, path: str = ""):
     await websocket.accept()
