@@ -163,7 +163,7 @@ class ProxyServer:
 def main():
     parser = argparse.ArgumentParser(description='HTTP 代理服务器')
     parser.add_argument('--host', default='0.0.0.0')
-    parser.add_argument('--port', type=int, default=None)
+    parser.add_argument('--port', type=int, default=5000)
     parser.add_argument('--workers', type=int, default=200, help='最大并发线程数')
     parser.add_argument('--debug', action='store_true')
     args = parser.parse_args()
