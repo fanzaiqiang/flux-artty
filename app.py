@@ -117,8 +117,8 @@ async def dial_target(host: str, port: int, payload: bytes = None):
         raise e
 
 
-@app.websocket("/")
-async def websocket_endpoint(websocket: WebSocket):
+@app.websocket("/{path:path}")
+async def websocket_endpoint(websocket: WebSocket, path: str = ""):
     await websocket.accept()
 
     early_header = websocket.headers.get("sec-websocket-protocol", "")
