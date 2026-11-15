@@ -143,6 +143,16 @@ async def diag():
             w.close()
         except Exception as e:
             out[name + "_ms"] = "ERR " + repr(e)[:60]
+    import socket as _sk
+    for fam, nm in ((_sk.AF_INET, "dial_v4_ms"), (_sk.AF_INET6, "dial_v6_ms")):
+        t = time.time()
+        try:
+            infos = await asyncio.wait_for(loop.getaddrinfo("www.cloudflare.com", 80, family=fam, type=_sk.SOCK_STREAM), 5)
+            _, w = await asyncio.wait_for(asyncio.open_connection(infos[0][4][0], 80), 5)
+            out[nm] = int((time.time() - t) * 1000)
+            w.close()
+        except Exception as e:
+            out[nm] = "ERR " + repr(e)[:50]
     try:
         r, w = await asyncio.wait_for(
             asyncio.open_connection("speed.cloudflare.com", 443, ssl=ssl.create_default_context()), 8)
