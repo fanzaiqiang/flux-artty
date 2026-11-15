@@ -9,7 +9,7 @@ app = FastAPI()
 # ==================== Hard-code 配置 ====================
 # 16字节的 Key（对应 JS 中由 U1~U5 转换出来的 16 字节二进制数据）
 # 这里写死了一个示例 32 位 hex 转成的 16 字节，可按需修改
-HARDCODED_KEY = bytes.fromhex("00000000000000000000000000000000")
+HARDCODED_KEY = bytes.fromhex("2078e2ee83e84f1b97b2e24dffff6f71")
 
 # 拨号超时时间（秒）
 DIAL_TIMEOUT = 1.5
