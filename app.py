@@ -1,4 +1,5 @@
 import asyncio
+import socket
 import base64
 import struct
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
@@ -109,6 +110,10 @@ async def dial_target(host: str, port: int, payload: bytes = None):
         reader, writer = await asyncio.wait_for(
             asyncio.open_connection(host, port), timeout=DIAL_TIMEOUT
         )
+        try:
+            writer.get_extra_info("socket").setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
         if payload:
             writer.write(payload)
             await writer.drain()
@@ -211,7 +216,7 @@ async def websocket_endpoint(websocket: WebSocket, path: str = ""):
         received = False
         try:
             while True:
-                chunk = await reader.read(8192)
+                chunk = await reader.read(65536)
                 if not chunk:
                     break
                 received = True
