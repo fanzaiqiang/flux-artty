@@ -1,4 +1,6 @@
 import asyncio
+import os
+import uuid
 import socket
 import base64
 import struct
@@ -6,10 +8,17 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 
 app = FastAPI()
 
-# ==================== Hard-code 配置 ====================
-# 16字节的 Key（对应 JS 中由 U1~U5 转换出来的 16 字节二进制数据）
-# 这里写死了一个示例 32 位 hex 转成的 16 字节，可按需修改
-HARDCODED_KEY = bytes.fromhex("2078e2ee83e84f1b97b2e24dffff6f71")
+def load_key() -> bytes:
+    """从环境变量 U12345 读取 UUID (其中的 * 替换为 -), 返回 16 字节"""
+    value = os.environ.get("U12345", "").strip().replace("*", "-")
+    try:
+        return uuid.UUID(value).bytes
+    except ValueError:
+        # 不输出变量值, 避免密钥进入日志
+        raise RuntimeError("环境变量 U12345 未设置或不是合法 UUID") from None
+
+
+UUID_KEY = load_key()
 
 # 拨号超时时间（秒）
 DIAL_TIMEOUT = 1.5
@@ -180,7 +189,7 @@ async def websocket_endpoint(websocket: WebSocket, path: str = ""):
     await websocket.accept()
 
     early_header = websocket.headers.get("sec-websocket-protocol", "")
-    key = HARDCODED_KEY
+    key = UUID_KEY
 
     remote_reader = None
     remote_writer = None
